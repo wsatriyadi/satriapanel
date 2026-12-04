@@ -216,11 +216,18 @@ func (m *processManager) stopApp(app *App, silent bool) {
 	}
 	m.mu.Unlock()
 	switch {
-	case st != nil && st.driver == "pm2":
+	case (st != nil && st.driver == "pm2") || (st == nil && app.Driver == "pm2"):
 		_ = runCmd(context.Background(), "pm2 stop "+pm2Name(app.Slug), 30*time.Second)
 		_, _ = runCmdOutput(context.Background(), "pm2 delete "+pm2Name(app.Slug), 30*time.Second)
-	case st != nil && st.driver == "systemd":
+		// Simpan daftar PM2 agar proses yang dihentikan tidak bangkit lagi
+		// dari dump lama saat server reboot (pm2 resurrect).
+		_ = runCmd(context.Background(), "pm2 save", 20*time.Second)
+	case (st != nil && st.driver == "systemd") || (st == nil && app.Driver == "systemd"):
 		_ = runCmd(context.Background(), "systemctl stop "+systemdUnit(app.Slug), 30*time.Second)
+		// Nonaktifkan juga auto-start unit: tanpa ini aplikasi yang sengaja
+		// dihentikan dari panel akan hidup lagi sendiri pada reboot server
+		// berikutnya karena unit-nya masih enabled.
+		_ = runCmd(context.Background(), "systemctl disable "+systemdUnit(app.Slug), 20*time.Second)
 	case st != nil && st.driver == "supervisor":
 		_ = runCmd(context.Background(), "supervisorctl stop "+"satriapanel-"+app.Slug, 30*time.Second)
 		_ = os.Remove("/etc/supervisor/conf.d/satriapanel-" + app.Slug + ".conf")
@@ -398,6 +405,22 @@ redirect_stderr=true
 	return nil
 }
 
+// adopt mendaftarkan aplikasi yang ternyata sudah berjalan lewat driver-nya
+// (mis. unit systemd yang hidup sendiri saat boot server, di luar pengelolaan
+// panel) agar panel dapat menghentikan/me-restart aplikasi itu tanpa harus
+// start ulang. Hanya driver eksternal yang dapat diadopsi; proses direct
+// tanpa PID yang dikenal tidak.
+func (m *processManager) adopt(appID int64, driver string) {
+	if driver != "systemd" && driver != "pm2" && driver != "supervisor" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.procs[appID]; !ok {
+		m.procs[appID] = &procState{appID: appID, driver: driver, started: time.Now()}
+	}
+}
+
 func (m *processManager) statusFromDriver(app *App) string {
 	if app == nil {
 		return "berhenti"
@@ -421,12 +444,25 @@ func (m *processManager) statusFromDriver(app *App) string {
 						return "berhenti"
 					}
 				}
+				// PM2 menjawab dengan daftar valid tetapi proses aplikasi
+				// tidak ada di dalamnya: aplikasi memang berhenti.
+				return "berhenti"
 			}
 		}
 	case "systemd":
-		out, err := runCmdOutput(context.Background(), "systemctl is-active "+systemdUnit(app.Slug), 10*time.Second)
-		if err == nil && strings.TrimSpace(out) == "active" {
+		if runtime.GOOS != "linux" {
+			return ""
+		}
+		out, _ := runCmdOutput(context.Background(), "systemctl is-active "+systemdUnit(app.Slug), 10*time.Second)
+		switch strings.TrimSpace(out) {
+		case "active":
 			return "berjalan"
+		case "":
+			// systemctl tidak menjawab (tidak terpasang): tidak tahu.
+			return ""
+		default:
+			// inactive/failed/deactivating/dll: unit ada tetapi tidak jalan.
+			return "berhenti"
 		}
 	case "supervisor":
 		out, err := runCmdOutput(context.Background(), "supervisorctl status "+supervisorProgram(app.Slug), 10*time.Second)
@@ -599,21 +635,9 @@ func runCmd(ctx context.Context, command string, timeout time.Duration) error {
 }
 
 func runCmdOutput(ctx context.Context, command string, timeout time.Duration) (string, error) {
-	return runCmdOutputDir(ctx, "", command, timeout)
-}
-
-// runCmdOutputDir sama seperti runCmdOutput, tetapi perintah dijalankan dengan
-// cmd.Dir = dir bila dir tidak kosong. Wajib untuk perintah yang perilakunya
-// bergantung pada direktori kerja — misalnya `docker compose`, yang mencari
-// berkas compose dari cwd; tanpa ini compose gagal "no configuration file
-// provided" saat panel berjalan dari direktori lain.
-func runCmdOutputDir(ctx context.Context, dir, command string, timeout time.Duration) (string, error) {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := shellCommand(cctx, command)
-	if dir != "" {
-		cmd.Dir = dir
-	}
 	setProcAttr(cmd)
 	out, err := cmd.CombinedOutput()
 	if cctx.Err() == context.DeadlineExceeded {
